@@ -1,0 +1,381 @@
+# =============================================================================
+# Application 3 — citizen-petition-ai-poc — HOST nginx server block
+#
+# This file configures APPLICATION 3 ONLY. It names no other stack, and the
+# only backends it can reach are the two loopback ports App 3 owns:
+#
+#     127.0.0.1:8200   citizen-petition-ai-poc-web   (SPA, nginx in container)
+#     127.0.0.1:8201   citizen-petition-ai-poc-api   (Express, node)
+#
+# Applications 1 and 2 keep their own server blocks and their own upstreams.
+# Nothing here reads, overrides or reloads theirs.
+#
+# -----------------------------------------------------------------------------
+# INSTALL
+#
+#   1. Substitute the domain placeholder:
+#
+#        export APP3_DOMAIN=petitions.example.gov.in
+#        sed "s|<APP3_DOMAIN>|$APP3_DOMAIN|g" \
+#            citizen-petition-ai-poc.conf.template \
+#            > /etc/nginx/sites-available/citizen-petition-ai-poc.conf
+#
+#   2. Create the ACME webroot:
+#
+#        mkdir -p /var/www/certbot
+#
+#   3. Enable and test. `nginx -t` checks the WHOLE host config, so a failure
+#      here would also block config work for Applications 1 and 2 — test before
+#      reloading, never after:
+#
+#        ln -s /etc/nginx/sites-available/citizen-petition-ai-poc.conf \
+#              /etc/nginx/sites-enabled/
+#        nginx -t && systemctl reload nginx
+#
+#   4. Obtain the certificate over HTTP (the :80 block below already serves the
+#      challenge):
+#
+#        certbot certonly --webroot -w /var/www/certbot -d "$APP3_DOMAIN"
+#
+#   5. ENABLE HTTPS. The :443 block ships commented out on purpose — see the
+#      warning above it. Uncomment it in one step, then test and reload:
+#
+#        sed -i 's/^#>//' /etc/nginx/sites-available/citizen-petition-ai-poc.conf
+#        nginx -t && systemctl reload nginx
+#
+#   6. Re-run step 3's test after every later edit.
+#
+# -----------------------------------------------------------------------------
+# HTTP/2 — note the directive form
+#
+# This uses the legacy `listen ... ssl http2;` parameter rather than the
+# standalone `http2 on;` directive, because the nginx on this host rejects the
+# latter (it was introduced in 1.25.1). Newer builds accept both and will log a
+# deprecation warning for this form; the warning is harmless.
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# Upstreams
+#
+# Named with an app3_ prefix so they cannot collide with an upstream declared by
+# Application 1 or Application 2 — upstream names share one namespace across the
+# whole http{} context.
+#
+# keepalive holds idle connections open to the containers, which matters most
+# for the SSE stream and for the long AI requests.
+# -----------------------------------------------------------------------------
+upstream app3_citizen_petition_frontend {
+    server 127.0.0.1:8200;
+    keepalive 16;
+}
+
+upstream app3_citizen_petition_backend {
+    server 127.0.0.1:8201;
+    keepalive 32;
+}
+
+
+# -----------------------------------------------------------------------------
+# OPTIONAL — rate limiting for the money-spending endpoints.
+#
+# Not enabled, because it was not requested and an unexpected 429 during
+# acceptance testing is its own kind of failure. Recorded here because the
+# deployment audit found that /analyse, /copilot, /e-gov-chat, /ocr-correct-ai
+# and /translate-text all sit under a single 120-req/min in-process budget with
+# no token ceiling and no per-user quota — roughly 7,200 model calls per hour
+# per IP once a live provider key is configured.
+#
+# Enable only after a live AI key is set, and pair it with a vendor-side budget
+# alert. Zone names are app3_-prefixed for the same reason as the upstreams.
+#
+#   limit_req_zone $binary_remote_addr zone=app3_ai:10m rate=30r/m;
+#
+# then inside the /api/ location:
+#
+#   limit_req zone=app3_ai burst=10 nodelay;
+#   limit_req_status 429;
+# -----------------------------------------------------------------------------
+
+
+# =============================================================================
+# :80 — ACME challenge, then redirect
+#
+# Stays in place permanently: certbot renews over HTTP, so removing this block
+# after the first issuance would break renewal.
+# =============================================================================
+server {
+    listen 80;
+    # listen [::]:80;          # uncomment only if the instance has IPv6
+
+    server_name <APP3_DOMAIN>;
+
+    server_tokens off;
+
+    access_log /var/log/nginx/app3-citizen-petition-access.log;
+    error_log  /var/log/nginx/app3-citizen-petition-error.log warn;
+
+    # Let's Encrypt webroot challenge. ^~ stops nginx evaluating regex
+    # locations, so nothing below can shadow it and break a renewal.
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+        default_type "text/plain";
+        access_log off;
+        try_files $uri =404;
+    }
+
+    # Everything else goes to HTTPS. Citizen PII and session JWTs must never
+    # cross the wire in clear, and the API sets the session cookie Secure under
+    # NODE_ENV=production, so a browser would silently drop it over HTTP.
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+
+# =============================================================================
+# :443 — Application 3
+#
+# +-------------------------------------------------------------------------+
+# | SHIPPED COMMENTED OUT. DO NOT UNCOMMENT BEFORE THE CERTIFICATE EXISTS.   |
+# |                                                                          |
+# | nginx refuses to load a server block whose ssl_certificate file is       |
+# | missing. On this host that would make `nginx -t` fail for the ENTIRE     |
+# | configuration and a `systemctl restart nginx` take Applications 1 and 2  |
+# | offline with it. A reload would be rejected and leave the old config     |
+# | running, but a restart or a reboot would not.                            |
+# |                                                                          |
+# | Run step 4 of INSTALL first, then:  sed -i 's/^#>//' <this file>         |
+# +-------------------------------------------------------------------------+
+# =============================================================================
+#>server {
+#>    listen 443 ssl http2;
+#>    # listen [::]:443 ssl http2;     # uncomment only if the instance has IPv6
+#>
+#>    server_name <APP3_DOMAIN>;
+#>
+#>    server_tokens off;
+#>
+#>    access_log /var/log/nginx/app3-citizen-petition-access.log;
+#>    error_log  /var/log/nginx/app3-citizen-petition-error.log warn;
+#>
+#>    # --- TLS ---------------------------------------------------------------
+#>    ssl_certificate     /etc/letsencrypt/live/<APP3_DOMAIN>/fullchain.pem;
+#>    ssl_certificate_key /etc/letsencrypt/live/<APP3_DOMAIN>/privkey.pem;
+#>
+#>    ssl_protocols       TLSv1.2 TLSv1.3;
+#>    ssl_prefer_server_ciphers off;
+#>    ssl_session_cache   shared:app3_ssl:10m;
+#>    ssl_session_timeout 1d;
+#>    ssl_session_tickets off;
+#>
+#>    # OCSP stapling. chain.pem is written by certbot alongside the others.
+#>    ssl_stapling        on;
+#>    ssl_stapling_verify on;
+#>    ssl_trusted_certificate /etc/letsencrypt/live/<APP3_DOMAIN>/chain.pem;
+#>
+#>    # --- upload ceiling ----------------------------------------------------
+#>    # The API caps uploads at 15 MB and returns a clean JSON error at that
+#>    # limit. 20 MB here leaves room for multipart overhead and keeps nginx
+#>    # from intercepting with its own 413 HTML, which the SPA cannot parse.
+#>    client_max_body_size 20m;
+#>    client_body_timeout  120s;
+#>
+#>    # gzip is handled by the container's own nginx; nginx will not re-compress
+#>    # an already-compressed upstream response.
+#>
+#>    # =======================================================================
+#>    # BLOCKED ENDPOINTS
+#>    # =======================================================================
+#>
+#>    # /api/auth/demo-users returns plaintext working credentials whenever
+#>    # system_config.DEMO_MODE is 'true' — which is exactly what the seed
+#>    # writes — and it carries no authenticate middleware, so it is reachable
+#>    # by anyone who can reach the API.
+#>    #
+#>    # This is defence-in-depth, NOT a fix. The endpoint still answers on
+#>    # 127.0.0.1:8201 and to anything else sharing the host. The real remedies
+#>    # are to set DEMO_MODE to 'false' after seeding and to remove the route.
+#>    #
+#>    # The regex covers the trailing-slash form too: Express runs with strict
+#>    # routing off, so /api/auth/demo-users/ reaches the same handler, and an
+#>    # exact-match location would not have caught it. A regex location is
+#>    # evaluated before prefix locations, so this cannot be shadowed by /api/.
+#>    location ~ ^/api/auth/demo-users/?$ {
+#>        access_log off;
+#>        return 404;
+#>    }
+#>
+#>    # =======================================================================
+#>    # HEALTH
+#>    # =======================================================================
+#>
+#>    # Public probe: liveness only, no application detail, never proxied.
+#>    location = /healthz {
+#>        access_log off;
+#>        add_header Content-Type text/plain always;
+#>        return 200 "ok\n";
+#>    }
+#>
+#>    # The application's own health endpoint carries no authentication and
+#>    # returns row counts for five tables — users, petitions, acts, departments
+#>    # and authorities. Useful to an operator on the box, not something to
+#>    # publish. Restricted to loopback and RFC1918; everything else gets 403.
+#>    location = /api/health {
+#>        allow 127.0.0.1;
+#>        allow 10.0.0.0/8;
+#>        allow 172.16.0.0/12;
+#>        allow 192.168.0.0/16;
+#>        deny  all;
+#>
+#>        access_log off;
+#>
+#>        proxy_pass http://app3_citizen_petition_backend;
+#>        proxy_http_version 1.1;
+#>        proxy_set_header Connection        "";
+#>        proxy_set_header Host              $host;
+#>        proxy_set_header X-Forwarded-For   $remote_addr;
+#>        proxy_set_header X-Forwarded-Proto $scheme;
+#>    }
+#>
+#>    # =======================================================================
+#>    # SERVER-SENT EVENTS  —  /api/cp/stream
+#>    #
+#>    # The officer dashboard updates through this stream. It must not be
+#>    # buffered, must not be cached, and must not be closed at the ordinary
+#>    # read timeout: it is a single response that stays open for the session.
+#>    #
+#>    # ^~ so no regex location can take it, and the prefix is longer than
+#>    # /api/ so it wins the prefix match regardless.
+#>    #
+#>    # The application already sends X-Accel-Buffering: no and a keep-alive
+#>    # comment every 25 s; this block is the other half of that contract.
+#>    # =======================================================================
+#>    location ^~ /api/cp/stream {
+#>        proxy_pass http://app3_citizen_petition_backend;
+#>
+#>        proxy_buffering off;
+#>        proxy_cache off;
+#>        proxy_http_version 1.1;
+#>        proxy_set_header Connection "";
+#>        proxy_read_timeout 3600s;
+#>        access_log off;
+#>        chunked_transfer_encoding off;
+#>
+#>        # proxy_set_header does not inherit once a location sets any of its
+#>        # own, so the standard three are repeated here deliberately.
+#>        proxy_set_header Host              $host;
+#>        proxy_set_header X-Forwarded-For   $remote_addr;
+#>        proxy_set_header X-Forwarded-Proto $scheme;
+#>    }
+#>
+#>    # =======================================================================
+#>    # API  —  everything else under /api/
+#>    # =======================================================================
+#>    location /api/ {
+#>        proxy_pass http://app3_citizen_petition_backend;
+#>
+#>        proxy_http_version 1.1;
+#>        proxy_set_header Connection "";
+#>
+#>        proxy_set_header Host              $host;
+#>
+#>        # SET, never append. $proxy_add_x_forwarded_for would carry through a
+#>        # client-supplied header, and the API runs with `trust proxy` — so a
+#>        # spoofed value would defeat the per-IP rate limiters AND the login
+#>        # lockout, both of which key on req.ip.
+#>        proxy_set_header X-Forwarded-For   $remote_addr;
+#>        proxy_set_header X-Forwarded-Proto $scheme;
+#>
+#>        # OCR re-runs, AI analysis and the Copilot are awaited server-side.
+#>        # The NVIDIA provider alone allows 90 s and the PDF renderer caps at
+#>        # 180 s; nginx's 60 s default would cut those off mid-flight.
+#>        proxy_read_timeout 300s;
+#>        proxy_send_timeout 300s;
+#>        proxy_connect_timeout 10s;
+#>
+#>        # The API sets Cache-Control: no-store on every response and its own
+#>        # strict CSP. Nothing is added here, so those pass through untouched.
+#>        proxy_buffering on;
+#>    }
+#>
+#>    # =======================================================================
+#>    # FRONTEND  —  the SPA container on 8200
+#>    # =======================================================================
+#>
+#>    # Vite content-hashes everything under /assets, so a given URL's bytes
+#>    # never change. proxy_hide_header first, so the container's own
+#>    # Cache-Control cannot arrive alongside this one as a duplicate.
+#>    location ^~ /assets/ {
+#>        proxy_pass http://app3_citizen_petition_frontend;
+#>        proxy_http_version 1.1;
+#>        proxy_set_header Connection        "";
+#>        proxy_set_header Host              $host;
+#>        proxy_set_header X-Forwarded-For   $remote_addr;
+#>        proxy_set_header X-Forwarded-Proto $scheme;
+#>
+#>        proxy_hide_header Cache-Control;
+#>        add_header Cache-Control "public, max-age=31536000, immutable" always;
+#>        add_header X-Content-Type-Options "nosniff" always;
+#>    }
+#>
+#>    location ^~ /fonts/ {
+#>        proxy_pass http://app3_citizen_petition_frontend;
+#>        proxy_http_version 1.1;
+#>        proxy_set_header Connection        "";
+#>        proxy_set_header Host              $host;
+#>        proxy_set_header X-Forwarded-For   $remote_addr;
+#>        proxy_set_header X-Forwarded-Proto $scheme;
+#>
+#>        proxy_hide_header Cache-Control;
+#>        add_header Cache-Control "public, max-age=31536000, immutable" always;
+#>        add_header X-Content-Type-Options "nosniff" always;
+#>    }
+#>
+#>    # The SPA shell and every SPA route. index.html references the hashed
+#>    # assets by name, so caching it would pin a returning browser to a stale
+#>    # bundle against a freshly deployed API.
+#>    #
+#>    # The container serves the SPA fallback (try_files $uri /index.html), so
+#>    # deep links resolve there rather than here.
+#>    location / {
+#>        proxy_pass http://app3_citizen_petition_frontend;
+#>        proxy_http_version 1.1;
+#>        proxy_set_header Connection        "";
+#>        proxy_set_header Host              $host;
+#>        proxy_set_header X-Forwarded-For   $remote_addr;
+#>        proxy_set_header X-Forwarded-Proto $scheme;
+#>
+#>        proxy_read_timeout 60s;
+#>
+#>        proxy_hide_header Cache-Control;
+#>        add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+#>
+#>        # --- security headers for the SPA ----------------------------------
+#>        # add_header does not inherit once a location sets any of its own, so
+#>        # every header this response needs is listed here.
+#>        #
+#>        # HSTS: one year, matching what the API already sends under
+#>        # NODE_ENV=production. Add preload only once you are certain every
+#>        # subdomain is HTTPS-only — it is very hard to undo.
+#>        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+#>        add_header X-Content-Type-Options    "nosniff"     always;
+#>        add_header X-Frame-Options           "DENY"        always;
+#>        add_header Referrer-Policy           "no-referrer" always;
+#>        add_header Permissions-Policy        "geolocation=(), camera=(), microphone=(), payment=(), usb=()" always;
+#>
+#>        # CSP for the built React bundle.
+#>        #
+#>        #   script-src 'self'          Vite emits external, hashed modules
+#>        #   style-src  'unsafe-inline' React style={} attributes need it
+#>        #   img-src    data: blob:     html2canvas and jsPDF canvas exports
+#>        #   font-src   data:           @fontsource inlines small faces
+#>        #   connect-src 'self'         same-origin XHR plus the SSE stream
+#>        #
+#>        # UNVERIFIED against the running SPA. If the browser console reports
+#>        # violations, switch the header name to the Report-Only variant on the
+#>        # line below, tune, then switch back. Do not simply delete it.
+#>        add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
+#>        # add_header Content-Security-Policy-Report-Only "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'" always;
+#>    }
+#>}

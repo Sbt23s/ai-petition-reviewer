@@ -1,0 +1,180 @@
+# =============================================================================
+# Application 3 — citizen-petition-ai-poc — PRODUCTION compose (EC2)
+#
+# WHY THIS FILE EXISTS, SEPARATE FROM docker-compose.yml
+#
+# The development compose declares `build: { context: .., dockerfile: ... }`.
+# That context is the repository root, which does not exist on the EC2 host —
+# only this directory is deployed. Worse, `..` there would resolve to
+# /opt/apps/, a directory belonging to every application on the box.
+#
+# This file therefore has NO build stanza at all. The host can only ever pull
+# prebuilt, SHA-tagged images from Docker Hub, which is also what keeps image
+# builds off a shared t3.medium.
+#
+# Everything else is carried over from docker-compose.yml unchanged: one API
+# replica, the citizen_petition_data volume, the resource caps, the loopback
+# port bindings, the log rotation and the HTTP healthcheck.
+#
+# -----------------------------------------------------------------------------
+# APP 3 ONLY
+#   compose project   citizen-petition-ai-poc
+#   host ports        127.0.0.1:8200 -> web:80,  127.0.0.1:8201 -> api:4000
+#   volume            citizen_petition_data
+#   network           citizen_petition_net
+#
+# App 1 (:8000) and App 2 (:8100/:8101) own different projects, volumes and
+# networks. Nothing here names them.
+#
+# -----------------------------------------------------------------------------
+# USAGE (deploy/scripts/deploy.sh drives this; shown for manual operation)
+#
+#   cd /opt/apps/citizen-petition-ai-poc
+#   docker compose -p citizen-petition-ai-poc -f docker-compose.prod.yml pull api web
+#   docker compose -p citizen-petition-ai-poc -f docker-compose.prod.yml up -d --no-build api web
+#
+# IMAGE_TAG and JWT_SECRET both come from ./.env, which lives ONLY on the host
+# and is never committed, never built into an image and never sent to CI.
+# =============================================================================
+
+name: citizen-petition-ai-poc
+
+services:
+
+  api:
+    container_name: citizen-petition-ai-poc-api
+    # Immutable, SHA-tagged. IMAGE_TAG is rewritten in ./.env by deploy.sh, one
+    # line at a time, so the surrounding secrets are never rewritten.
+    image: subashawsdevops/citizen-petition-ai-poc-api:${IMAGE_TAG:?IMAGE_TAG is required. deploy.sh sets it in .env; set it manually to deploy by hand.}
+
+    # One replica, always. The rate limiter, the SSE subscriber set, the job
+    # runner and the login lockout are in-process, and SQLite WAL admits a
+    # single writer. container_name is the physical guarantee.
+    deploy:
+      replicas: 1
+
+    ports:
+      - "127.0.0.1:8201:4000"
+
+    environment:
+      NODE_ENV: production
+      PORT: "4000"
+      DB_PATH: /app/server/data/gov.db
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required. It lives in /opt/apps/citizen-petition-ai-poc/.env on the host only.}
+      FRONTEND_URL: http://web:80
+      OCR_LANGS: ${OCR_LANGS:-tam+eng}
+      SEED_ON_START: ${SEED_ON_START:-auto}
+
+      # Optional. Blank keeps the deterministic local AI provider: no outbound
+      # calls, no spend, no key to leak.
+      AI_PROVIDER: ${AI_PROVIDER:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
+      OPENAI_EMBED_MODEL: ${OPENAI_EMBED_MODEL:-}
+      GROK_API_KEY: ${GROK_API_KEY:-}
+      GROK_MODEL: ${GROK_MODEL:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-}
+      GROQ_BASE_URL: ${GROQ_BASE_URL:-}
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
+      NVIDIA_MODEL: ${NVIDIA_MODEL:-}
+      NVIDIA_BASE_URL: ${NVIDIA_BASE_URL:-}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-}
+      OLLAMA_EMBED_MODEL: ${OLLAMA_EMBED_MODEL:-}
+      TRANSLATE_API_URL: ${TRANSLATE_API_URL:-}
+      TRANSLATE_API_KEY: ${TRANSLATE_API_KEY:-}
+      TRANSLATE_API_AUTH: ${TRANSLATE_API_AUTH:-bearer}
+      TRANSLATE_API_KEY_HEADER: ${TRANSLATE_API_KEY_HEADER:-X-API-Key}
+      TRANSLATE_API_TIMEOUT_MS: ${TRANSLATE_API_TIMEOUT_MS:-}
+      FIRECRAWL_API_KEY: ${FIRECRAWL_API_KEY:-}
+      GOOGLE_SEARCH_API_KEY: ${GOOGLE_SEARCH_API_KEY:-}
+      GOOGLE_SEARCH_CX: ${GOOGLE_SEARCH_CX:-}
+      ACT_VERIFY_GAP_MS: ${ACT_VERIFY_GAP_MS:-}
+
+    volumes:
+      - citizen_petition_data:/app/server/data
+      - ./entrypoint.sh:/usr/local/bin/app-entrypoint.sh:ro
+
+    entrypoint: ["/bin/sh", "/usr/local/bin/app-entrypoint.sh"]
+
+    networks:
+      - citizen_petition_net
+
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 60s
+
+    security_opt:
+      - no-new-privileges:true
+
+    cpus: 1.5
+    mem_limit: 1.5g
+    mem_reservation: 512m
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          node -e "fetch('http://127.0.0.1:4000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  web:
+    container_name: citizen-petition-ai-poc-web
+    image: subashawsdevops/citizen-petition-ai-poc-web:${IMAGE_TAG:?IMAGE_TAG is required. deploy.sh sets it in .env; set it manually to deploy by hand.}
+
+    deploy:
+      replicas: 1
+
+    ports:
+      - "127.0.0.1:8200:80"
+
+    depends_on:
+      api:
+        condition: service_healthy
+
+    networks:
+      - citizen_petition_net
+
+    restart: unless-stopped
+
+    security_opt:
+      - no-new-privileges:true
+
+    cpus: 0.25
+    mem_limit: 64m
+    mem_reservation: 16m
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  citizen_petition_data:
+    name: citizen_petition_data
+    driver: local
+
+networks:
+  citizen_petition_net:
+    name: citizen_petition_net
+    driver: bridge

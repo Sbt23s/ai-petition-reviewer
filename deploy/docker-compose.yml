@@ -1,0 +1,248 @@
+# =============================================================================
+# Application 3 — citizen-petition-ai-poc
+#
+# Runs on an EC2 host shared with two other production stacks. Nothing in this
+# file names, reaches, or depends on either of them:
+#
+#   App 1  ai-petition-generator   127.0.0.1:8000        <- untouched
+#   App 2  post-design-generator   127.0.0.1:8100/8101   <- untouched
+#   App 3  THIS STACK              127.0.0.1:8200/8201
+#
+# Every host port binds to 127.0.0.1, so nothing is reachable from outside the
+# instance except through the host nginx, which terminates TLS.
+#
+# Usage — always scope the project explicitly:
+#
+#   cd deploy
+#   cp .env.example .env && chmod 600 .env     # then set JWT_SECRET
+#   docker compose -p citizen-petition-ai-poc up -d --build
+#   docker compose -p citizen-petition-ai-poc ps
+#   docker compose -p citizen-petition-ai-poc logs -f api
+#   docker compose -p citizen-petition-ai-poc down        # this project only
+#
+# NEVER run `docker system prune`, `docker volume prune`, `docker network
+# prune` or `docker stop $(docker ps -q)` on this host — all are global and
+# would reach Applications 1 and 2.
+#
+# Values come from deploy/.env, which Compose reads automatically because it
+# sits beside this file. See .env.example.
+# =============================================================================
+
+name: citizen-petition-ai-poc
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # api — Express + SQLite + Tesseract
+  #
+  # EXACTLY ONE REPLICA, and this is not a preference. The rate limiter, the SSE
+  # subscriber set, the background job runner and the login lockout are all
+  # in-process Maps/Sets, and SQLite in WAL mode admits a single writer. A second
+  # replica would silently drop real-time events and put two writers on one
+  # database file. `container_name` is the physical guarantee — Docker cannot
+  # create two containers with the same name — and deploy.replicas states the
+  # intent alongside it.
+  # ---------------------------------------------------------------------------
+  api:
+    container_name: citizen-petition-ai-poc-api
+    build:
+      # Context is the REPOSITORY ROOT, one level up: the monorepo has a single
+      # root package-lock.json and npm workspaces resolve from there.
+      context: ..
+      dockerfile: server/Dockerfile
+    image: citizen-petition-ai-poc-api:latest
+
+    deploy:
+      replicas: 1
+
+    # Backend reachable only from the loopback interface of the host.
+    ports:
+      - "127.0.0.1:8201:4000"
+
+    environment:
+      NODE_ENV: production
+      PORT: "4000"
+
+      # Inside the named volume, so the database and its -wal/-shm siblings
+      # survive container recreation.
+      DB_PATH: /app/server/data/gov.db
+
+      # REQUIRED. Compose refuses to start the stack if this is unset or empty,
+      # which is deliberate: without it the API signs tokens with a hard-coded
+      # development default. The application itself also throws at startup when
+      # NODE_ENV=production and JWT_SECRET is absent.
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required. Copy .env.example to .env and set it, e.g. openssl rand -hex 32}
+
+      # The App 3 frontend, addressed by its service name on the App 3 network.
+      # Never localhost: inside this container localhost is the API itself.
+      #
+      # NOTE: no code in server/src currently reads FRONTEND_URL. It is wired
+      # here so a future CORS allow-list or absolute-link builder has a correct
+      # value to consume, and so the deployment records where the UI lives.
+      FRONTEND_URL: http://web:80
+
+      OCR_LANGS: ${OCR_LANGS:-tam+eng}
+
+      # Seeding policy — read by entrypoint.sh, not by the application.
+      SEED_ON_START: ${SEED_ON_START:-auto}
+
+      # --- optional: AI providers -------------------------------------------
+      # All blank by default. With none set the API uses its deterministic local
+      # provider: no outbound calls, no spend, no key to leak. Empty strings are
+      # falsy in the provider lookup, so blank behaves exactly as unset.
+      AI_PROVIDER: ${AI_PROVIDER:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-}
+      OPENAI_EMBED_MODEL: ${OPENAI_EMBED_MODEL:-}
+      GROK_API_KEY: ${GROK_API_KEY:-}
+      GROK_MODEL: ${GROK_MODEL:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-}
+      GROQ_BASE_URL: ${GROQ_BASE_URL:-}
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
+      NVIDIA_MODEL: ${NVIDIA_MODEL:-}
+      NVIDIA_BASE_URL: ${NVIDIA_BASE_URL:-}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-}
+      OLLAMA_EMBED_MODEL: ${OLLAMA_EMBED_MODEL:-}
+
+      # --- optional: translation + search -----------------------------------
+      TRANSLATE_API_URL: ${TRANSLATE_API_URL:-}
+      TRANSLATE_API_KEY: ${TRANSLATE_API_KEY:-}
+      TRANSLATE_API_AUTH: ${TRANSLATE_API_AUTH:-bearer}
+      TRANSLATE_API_KEY_HEADER: ${TRANSLATE_API_KEY_HEADER:-X-API-Key}
+      TRANSLATE_API_TIMEOUT_MS: ${TRANSLATE_API_TIMEOUT_MS:-}
+      FIRECRAWL_API_KEY: ${FIRECRAWL_API_KEY:-}
+      GOOGLE_SEARCH_API_KEY: ${GOOGLE_SEARCH_API_KEY:-}
+      GOOGLE_SEARCH_CX: ${GOOGLE_SEARCH_CX:-}
+      ACT_VERIFY_GAP_MS: ${ACT_VERIFY_GAP_MS:-}
+
+    volumes:
+      # The only persistent state in App 3: gov.db (+ -wal, -shm) and every
+      # uploaded citizen document. Must be a local named volume — SQLite WAL
+      # needs real filesystem locking and corrupts on NFS/EFS.
+      - citizen_petition_data:/app/server/data
+
+      # Mounted rather than baked in, so the deployment layer can change the
+      # boot sequence without rebuilding the image.
+      - ./entrypoint.sh:/usr/local/bin/app-entrypoint.sh:ro
+
+    # Invoked through /bin/sh on purpose: a bind-mounted script checked out on
+    # Windows usually arrives without its executable bit, and exec'ing it
+    # directly would fail with "permission denied".
+    entrypoint: ["/bin/sh", "/usr/local/bin/app-entrypoint.sh"]
+
+    networks:
+      - citizen_petition_net
+
+    restart: unless-stopped
+
+    # tini as PID 1: reaps strays and forwards signals to node reliably.
+    init: true
+
+    # OCR and analysis run detached after the HTTP response and have no SIGTERM
+    # handler, so work in flight at shutdown is lost. This widens the window;
+    # it does not close it. Deploy when the queue is quiet.
+    stop_grace_period: 60s
+
+    security_opt:
+      - no-new-privileges:true
+
+    # --- resource protection for the shared host ---------------------------
+    # A single 10-page scanned PDF saturates a core for 30+ seconds and peaks
+    # near 1 GB across the tesseract WASM heap and node-canvas rasterisation.
+    # Uncapped, that starves Applications 1 and 2 or invites the host OOM killer
+    # to pick one of them as its victim.
+    cpus: 1.5
+    mem_limit: 1.5g
+    mem_reservation: 512m
+
+    # 300 MB ceiling on this container's logs.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    # A real HTTP request, never a process check. index.ts retries EADDRINUSE
+    # five times then gives up while leaving the process alive, and its
+    # uncaughtException handler swallows crashes — so a liveness-only probe
+    # would report healthy on a container listening on nothing.
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          node -e "fetch('http://127.0.0.1:4000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # ---------------------------------------------------------------------------
+  # web — Vite build served by nginx
+  #
+  # Static files only. It never touches the database and never seeds: the
+  # compiled seed exists solely in the api image.
+  # ---------------------------------------------------------------------------
+  web:
+    container_name: citizen-petition-ai-poc-web
+    build:
+      context: ..
+      dockerfile: web/Dockerfile
+    image: citizen-petition-ai-poc-web:latest
+
+    deploy:
+      replicas: 1
+
+    ports:
+      - "127.0.0.1:8200:80"
+
+    depends_on:
+      api:
+        condition: service_healthy
+
+    networks:
+      - citizen_petition_net
+
+    restart: unless-stopped
+
+    security_opt:
+      - no-new-privileges:true
+
+    cpus: 0.25
+    mem_limit: 64m
+    mem_reservation: 16m
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/healthz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+# -----------------------------------------------------------------------------
+# Dedicated volume. The explicit `name:` pins it to exactly this identifier
+# instead of the project-prefixed default, so the path an operator backs up is
+# the path written here. Nothing outside App 3 mounts it.
+# -----------------------------------------------------------------------------
+volumes:
+  citizen_petition_data:
+    name: citizen_petition_data
+    driver: local
+
+# -----------------------------------------------------------------------------
+# Dedicated bridge. App 1 and App 2 each keep their own; this network is not
+# external, not shared, and not attachable from another project.
+# -----------------------------------------------------------------------------
+networks:
+  citizen_petition_net:
+    name: citizen_petition_net
+    driver: bridge
